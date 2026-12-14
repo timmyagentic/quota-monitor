@@ -34,6 +34,8 @@ window copy.
 
 ## [Unreleased]
 
+## [1.0.20] — 2026-12-14
+
 #### Summary
 
 - The menu bar and Codex sidebar show recent local quota readings without repeatedly starting the Codex CLI.
