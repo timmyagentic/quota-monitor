@@ -34,6 +34,14 @@ window copy.
 
 ## [Unreleased]
 
+#### Summary
+
+- The menu bar and Codex sidebar show recent local quota readings without repeatedly starting the Codex CLI.
+
+### Changed
+
+- **Codex refresh.** Automatic checks reuse recent readings for up to five minutes and check live quota when the data expires or login changes. Manual refresh still requests current limits.
+
 ## [1.0.19] — 2026-11-28
 
 #### Summary

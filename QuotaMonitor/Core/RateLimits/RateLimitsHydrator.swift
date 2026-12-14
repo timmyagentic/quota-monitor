@@ -16,17 +16,47 @@ import GRDB
 /// `source_kind = 'claude_oauth'` is excluded so Claude's own samples
 /// (which share the table) can't leak into a Codex hydrate.
 enum RateLimitsHydrator {
-    static func loadLatest(database: DatabaseManager) async throws -> RateLimitSnapshot? {
+    /// Never use additional history roots (e.g. a bot's account) for the active quota.
+    /// A credential-file replacement invalidates older samples without reading any tokens.
+    struct Source: Equatable, Sendable {
+        let home: URL
+        let authModified: Date
+
+        static func current(home: URL? = SessionScanner.defaultCodexHome()) -> Source? {
+            guard let home else { return nil }
+            let access = FoundationSecurityScopedResourceAccessing().access(home)
+            defer { access.stop() }
+            guard let modified = try? home.appendingPathComponent("auth.json")
+                .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            else { return nil }
+            return Source(home: home, authModified: modified)
+        }
+    }
+
+    static func loadLatest(
+        database: DatabaseManager,
+        source: Source? = nil,
+        since: Date = .distantPast,
+        now: Date = .distantFuture
+    ) async throws -> RateLimitSnapshot? {
         try await database.pool.read { db in
             // Latest snapshot per limit group, joined back to fetch every
             // window in that snapshot. `COALESCE(limit_name, '')` keeps the
             // headline group separate from per-model additional limits.
+            let prefix = source?.home.appendingPathComponent("sessions").path
+            let lower = max(source?.authModified ?? since, since)
             let rows = try Row.fetchAll(db, sql: """
-                WITH latest_times AS (
+                WITH samples AS NOT MATERIALIZED (
+                    SELECT * FROM rate_limit_samples
+                    WHERE source_kind IN ('live', 'jsonl')
+                      AND sample_timestamp >= :lower AND sample_timestamp <= :upper
+                      AND (:root IS NULL OR
+                          (source_kind = 'jsonl' AND instr(source_path, :root) = 1))
+                ),
+                latest_times AS (
                     SELECT COALESCE(limit_name, '') AS lname,
                            MAX(sample_timestamp) AS sample_timestamp
-                    FROM rate_limit_samples
-                    WHERE source_kind IN ('live', 'jsonl')
+                    FROM samples
                     GROUP BY COALESCE(limit_name, '')
                 ),
                 latest_snapshots AS (
@@ -35,44 +65,45 @@ enum RateLimitsHydrator {
                            COALESCE(anchor.source_session_id, '') AS session_key,
                            anchor.sample_timestamp
                     FROM latest_times latest
-                    JOIN rate_limit_samples anchor
+                    JOIN samples anchor
                       ON COALESCE(anchor.limit_name, '') = latest.lname
                      AND anchor.sample_timestamp = latest.sample_timestamp
-                    WHERE anchor.source_kind IN ('live', 'jsonl')
-                      AND anchor.id = (
-                          SELECT candidate.id
-                          FROM rate_limit_samples candidate
-                          WHERE candidate.source_kind IN ('live', 'jsonl')
-                            AND COALESCE(candidate.limit_name, '') = latest.lname
-                            AND candidate.sample_timestamp = latest.sample_timestamp
-                          ORDER BY CASE WHEN candidate.source_kind = 'live' THEN 0 ELSE 1 END,
-                                   candidate.id DESC
-                          LIMIT 1
-                      )
+                    WHERE anchor.id = (
+                        SELECT candidate.id
+                        FROM samples candidate
+                        WHERE COALESCE(candidate.limit_name, '') = latest.lname
+                          AND candidate.sample_timestamp = latest.sample_timestamp
+                        ORDER BY CASE WHEN candidate.source_kind = 'live' THEN 0 ELSE 1 END,
+                                 candidate.id DESC
+                        LIMIT 1
+                    )
                 )
                 SELECT s.source_kind, s.source_session_id, s.bucket,
                        s.limit_name, s.plan_type,
                        s.used_percent, s.window_start, s.resets_at,
                        s.sample_timestamp
-                FROM rate_limit_samples s
+                FROM samples s
                 JOIN latest_snapshots latest
                   ON latest.lname = COALESCE(s.limit_name, '')
                  AND latest.source_kind = s.source_kind
                  AND latest.session_key = COALESCE(s.source_session_id, '')
                  AND latest.sample_timestamp = s.sample_timestamp
-                WHERE s.source_kind IN ('live', 'jsonl')
-                  AND s.id = (
-                      SELECT MAX(duplicate.id)
-                      FROM rate_limit_samples duplicate
-                      WHERE duplicate.source_kind = s.source_kind
-                        AND COALESCE(duplicate.source_session_id, '')
-                            = COALESCE(s.source_session_id, '')
-                        AND COALESCE(duplicate.limit_name, '')
-                            = COALESCE(s.limit_name, '')
-                        AND duplicate.sample_timestamp = s.sample_timestamp
-                        AND duplicate.bucket = s.bucket
-                  )
-                """)
+                WHERE s.id = (
+                    SELECT MAX(duplicate.id)
+                    FROM samples duplicate
+                    WHERE duplicate.source_kind = s.source_kind
+                      AND COALESCE(duplicate.source_session_id, '')
+                          = COALESCE(s.source_session_id, '')
+                      AND COALESCE(duplicate.limit_name, '')
+                          = COALESCE(s.limit_name, '')
+                      AND duplicate.sample_timestamp = s.sample_timestamp
+                      AND duplicate.bucket = s.bucket
+                )
+                """, arguments: [
+                    "lower": ISO8601.fractional.string(from: lower),
+                    "upper": ISO8601.fractional.string(from: now),
+                    "root": prefix.map { $0 + "/" }
+                ])
 
             guard !rows.isEmpty else { return nil }
 
@@ -87,6 +118,7 @@ enum RateLimitsHydrator {
                                       secondary: RateLimitSnapshot.Window?)] = [:]
             var plan: String?
             var newestCaptured: Date?
+            var headlineCaptured: Date?
 
             func snapshotKey(_ row: Row) -> String {
                 let sourceKind: String = row["source_kind"] ?? ""
@@ -138,6 +170,7 @@ enum RateLimitsHydrator {
                     else { entry.secondary = window }
                     additional[limitName] = entry
                 } else {
+                    headlineCaptured = captured
                     if bucket == .primary { primary = window }
                     else { secondary = window }
                 }
@@ -150,8 +183,9 @@ enum RateLimitsHydrator {
                 return nil
             }
 
+            // A recent per-model observation cannot refresh the headline quota.
             return RateLimitSnapshot(
-                capturedAt: newestCaptured ?? Date(),
+                capturedAt: headlineCaptured ?? newestCaptured ?? Date(),
                 planType: plan,
                 primary: primary,
                 secondary: secondary,

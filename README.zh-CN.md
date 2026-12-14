@@ -155,8 +155,13 @@ CodexMonitor 已于 2026-05-07 更名为 Quota Monitor，当前 Bundle ID 为
 
 | Provider | 实时额度来源 | 本地用量历史 |
 | --- | --- | --- |
-| Codex | `codex app-server`、`account/rateLimits/read` 与按需调用的 `account/usage/read` | `~/.codex/sessions` 与 `~/.codex/archived_sessions` |
+| Codex | 近期本地额度记录，必要时通过 `codex app-server` 实时查询 | `~/.codex/sessions` 与 `~/.codex/archived_sessions` |
 | Claude Code | 使用本机 Claude Code 凭据访问 Anthropic OAuth 用量接口 | `~/.claude/projects` 与 `~/.config/claude/projects` |
+
+自动刷新 Codex 额度时，优先使用当前 Codex 目录最近五分钟内导入的记录。
+如果记录缺失或过期、额度窗口已重置，或本机登录文件发生变化，下次刷新会实时查询。
+无法确认登录文件状态时也会使用实时查询。手动刷新直接请求当前额度，仍遵守服务端限流。
+“账户”活动视图仍按需调用 `account/usage/read`。
 
 Quota Monitor 可以使用独立安装的 Codex 或 Claude Code CLI，也可以发现合并后的
 第一方 `ChatGPT.app` 或旧版 `Codex.app` 内置的 Codex 二进制，以及 Claude Desktop
