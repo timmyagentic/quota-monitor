@@ -366,9 +366,14 @@ final class AppEnvironment {
         // disables external app-server calls, but the shadow DB may
         // already contain copied 5h / 7d samples that the UI should show.
         Task { [weak self] in
-            if let cached = try? await RateLimitsHydrator.loadLatest(database: db) {
+            let external = LocalQAEnvironment.allowsExternalDataSources()
+            let source = external ? RateLimitsHydrator.Source.current() : nil
+            guard !external || source != nil else { return }
+            if let cached = try? await RateLimitsHydrator.loadLatest(database: db, source: source, now: Date()) {
                 await MainActor.run {
-                    guard let self, self.latestRateLimits == nil else { return }
+                    guard let self, self.latestRateLimits == nil,
+                          !external || (self.poller != nil && source == RateLimitsHydrator.Source.current())
+                    else { return }
                     self.latestRateLimits = cached
                     self.applyCodexResetCreditsCountFallback(
                         cached.resetCreditsAvailable,
@@ -420,6 +425,17 @@ final class AppEnvironment {
         }
         self.poller = p
         Task { await p.start() }
+    }
+
+    /// Publish imported quota without triggering another scan or a live request.
+    func updateCodexQuotaFromHistory() async {
+        guard let poller, let snapshot = await poller.refreshFromHistory(),
+              poller === self.poller,
+              snapshot.capturedAt > (latestRateLimits?.capturedAt ?? .distantPast)
+        else { return }
+        latestRateLimits = snapshot
+        rateLimitsRefreshFailed = false
+        lastRateLimitsRefreshAt = snapshot.capturedAt
     }
 
     /// Boot just the Claude OAuth `/usage` poller. Independent lifecycle
@@ -506,6 +522,7 @@ final class AppEnvironment {
         guard let p = poller else { return }
         DeveloperLog.eventRecord("poller.codex.stop", category: "poller", provider: "codex")
         self.poller = nil
+        self.lastRateLimitsRefreshAt = nil
         self.latestRateLimits = nil
         self.latestCodexResetCredits = nil
         self.lastCodexResetCreditsError = nil
@@ -756,10 +773,11 @@ final class AppEnvironment {
             minInterval: throttle ? 30 : nil,
             trigger: trigger,
             parentOperation: op)
-        refreshCodexAccountUsage(
-            minInterval: throttle ? 300 : nil,
-            trigger: trigger,
-            parentOperation: op)
+        // Account activity has its own app-server request on Dashboard access.
+        // Merely opening the menu must not start it.
+        if !throttle {
+            refreshCodexAccountUsage(trigger: trigger, parentOperation: op)
+        }
         refreshClaudeUsage(trigger: trigger, parentOperation: op)
         // Retry directories that could not be watched at launch.
         ensureHistoryFileWatchers()

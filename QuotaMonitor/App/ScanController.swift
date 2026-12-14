@@ -190,6 +190,9 @@ extension AppEnvironment {
                     return Self.mergeScanReports(
                         try await codexReport, try await claudeTask.value)
                 }
+                if scanProviders.contains("codex"), merged.importedRateLimitSamples > 0 {
+                    await self.updateCodexQuotaFromHistory()
+                }
                 await MainActor.run {
                     self.lastScanReport = merged
                     if merged.didChangeReadModel {

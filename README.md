@@ -165,8 +165,15 @@ the legacy database and preferences; the old
 
 | Provider | Live quota source | Local usage history |
 | --- | --- | --- |
-| Codex | `codex app-server` with `account/rateLimits/read` and on-demand `account/usage/read` | `~/.codex/sessions` and `~/.codex/archived_sessions` |
+| Codex | Recent local quota samples, with `codex app-server` for live checks | `~/.codex/sessions` and `~/.codex/archived_sessions` |
 | Claude Code | Anthropic's OAuth usage endpoint with local Claude Code credentials | `~/.claude/projects` and `~/.config/claude/projects` |
+
+Automatic Codex quota checks prefer samples imported from the active Codex
+home within the last five minutes. Missing or expired data, a quota reset, or a
+change to the local login file triggers a live check on the next refresh.
+If login metadata is unavailable, the app uses live checks. Manual refresh
+requests current limits, subject to provider backoff. The optional Account
+activity view still uses `account/usage/read` on demand.
 
 Quota Monitor can use a standalone Codex or Claude Code CLI, the Codex binary
 bundled in the unified first-party `ChatGPT.app` or legacy `Codex.app`, or

@@ -420,4 +420,122 @@ struct RateLimitPollerTests {
         #expect(cooldown == nil, "an incidental 429-like substring must not start a cooldown")
         #expect(count == 0)
     }
+
+    private func importQuota(
+        into db: DatabaseManager, home: URL, age: TimeInterval = 10,
+        resetIn: TimeInterval = 3600, used: Double = 42, limit: String? = nil
+    ) async throws {
+        let reset = Date(timeIntervalSinceNow: resetIn)
+        let sample = RateLimitSampleRecord(
+            sourceKind: "jsonl", sourceSessionId: UUID().uuidString, bucket: "secondary",
+            sampleTimestamp: ISO8601.fractional.string(from: Date(timeIntervalSinceNow: -age)),
+            planType: nil, limitName: limit,
+            windowStart: ISO8601.fractional.string(from: reset.addingTimeInterval(-604800)),
+            resetsAt: ISO8601.fractional.string(from: reset),
+            usedPercent: used, remainingPercent: 100 - used,
+            sourcePath: home.appendingPathComponent("sessions/rollout-test.jsonl").path)
+        try await db.pool.write { conn in try sample.insert(conn) }
+    }
+
+    @Test("Launch, overlay and timer prefer current-home samples; manual refresh still goes live")
+    func localFirst() async throws {
+        let db = try makeDatabase()
+        let home = URL(fileURLWithPath: "/test/codex")
+        let mock = MockCodexRateLimitsFetcher(script: [.success(try makePayload())])
+        let snapshots = SnapshotBox()
+        let poller = RateLimitPoller(
+            fetcher: mock, database: db,
+            source: { .init(home: home, authModified: .distantPast) },
+            onSnapshot: { snapshots.append($0) })
+        try await importQuota(into: db, home: home)
+        try await importQuota(into: db, home: URL(fileURLWithPath: "/test/codex-bot"), age: 1, used: 99)
+
+        await poller.pollOnce(trigger: "launch")
+        #expect(snapshots.all.last?.secondary?.usedPercent == 42)
+        #expect(snapshots.all.last?.primary == nil)
+        try await importQuota(into: db, home: home, age: 5, used: 45)
+        let imported = try #require(await poller.refreshFromHistory())
+        #expect(imported.secondary?.usedPercent == 45)
+        await poller.pollOnce(trigger: "codex-overlay")
+        await poller.pollOnce(trigger: "popover")
+        await poller.pollOnce()
+        #expect(await mock.callCount == 0)
+        #expect(await poller._lastAttemptAtForTest == nil)
+        #expect(snapshots.all.last?.capturedAt == imported.capturedAt)
+        let count = try await db.pool.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM rate_limit_samples") }
+        #expect(count == 3)
+
+        await poller.pollOnce(trigger: "manual", bypassMinimumGap: true)
+        #expect(await mock.callCount == 1)
+        #expect(snapshots.all.last?.secondary?.usedPercent == 20)
+        await poller.pollOnce()
+        #expect(snapshots.all.last?.secondary?.usedPercent == 20)
+    }
+
+    @Test("Invalid, pre-login, expired or non-headline samples cannot suppress a live check",
+          arguments: ["stale", "expired", "pre-login", "future", "extra", "other-home"])
+    func liveFallback(reason: String) async throws {
+        let db = try makeDatabase()
+        let home = URL(fileURLWithPath: "/test/codex")
+        let source = RateLimitsHydrator.Source(
+            home: home, authModified: reason == "pre-login" ? Date() : .distantPast)
+        let mock = MockCodexRateLimitsFetcher(script: [.success(try makePayload())])
+        let poller = RateLimitPoller(
+            fetcher: mock, database: db, source: { source }, onSnapshot: { _ in })
+        try await importQuota(
+            into: db, home: reason == "other-home" ? URL(fileURLWithPath: "/test/bot") : home,
+            age: reason == "stale" ? 305 : (reason == "future" ? -60 : 10),
+            resetIn: reason == "expired" ? -1 : 3600,
+            limit: reason == "extra" ? "additional" : nil)
+        #expect(await poller.refreshFromHistory() == nil)
+        #expect(await mock.callCount == 0)
+        await poller.pollOnce()
+        #expect(await mock.callCount == 1)
+    }
+
+    @Test("Replacing login metadata forces calibration even with fresh imports")
+    func loginChange() async throws {
+        let db = try makeDatabase()
+        let home = TestResources.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let login = home.appendingPathComponent("auth.json")
+        try Data("{}".utf8).write(to: login)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: login.path)
+        let mock = MockCodexRateLimitsFetcher(script: [.success(try makePayload())])
+        let snapshots = SnapshotBox()
+        let poller = RateLimitPoller(
+            fetcher: mock, database: db, source: { .current(home: home) },
+            onSnapshot: { snapshots.append($0) })
+        try await importQuota(into: db, home: home)
+        await poller.pollOnce()
+        #expect(await mock.callCount == 0)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -30)], ofItemAtPath: login.path)
+        await poller.pollOnce()
+        #expect(await mock.callCount == 1)
+        #expect(snapshots.all.last?.secondary?.usedPercent == 20)
+    }
+
+    @Test("Local quota can update during backoff without lifting the live cooldown")
+    func localDuringCooldown() async throws {
+        let home = URL(fileURLWithPath: "/test/codex")
+        let db = try makeDatabase()
+        let mock = MockCodexRateLimitsFetcher(script: [.failure(NSError(
+            domain: "fixture", code: 429, userInfo: [NSLocalizedDescriptionKey: "Too Many Requests"]))])
+        let snapshots = SnapshotBox()
+        let poller = RateLimitPoller(
+            fetcher: mock, database: db, source: { .init(home: home, authModified: .distantPast) },
+            onSnapshot: { snapshots.append($0) })
+        await poller.pollOnce()
+        try await importQuota(into: db, home: home)
+        await poller.pollOnce()
+        #expect(snapshots.all.last?.secondary?.usedPercent == 42)
+        let result = await poller.pollOnce(trigger: "manual", bypassMinimumGap: true)
+        guard case .skipped(.rateLimitCooldown) = result else {
+            Issue.record("Manual refresh must respect the server cooldown")
+            return
+        }
+        #expect(await mock.callCount == 1)
+    }
 }

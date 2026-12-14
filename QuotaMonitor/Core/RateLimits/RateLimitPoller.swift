@@ -7,9 +7,8 @@ protocol CodexRateLimitsFetching: Sendable {
 
 extension AppServerClient: CodexRateLimitsFetching {}
 
-// Long-running background task that polls `account/rateLimits/read` on a fixed
-// interval, persists live samples into `rate_limit_samples`, and updates the
-// shared snapshot so the menu bar / charts react in real time.
+// Automatic refreshes reuse recent quota observations. Only a live
+// account/rateLimits/read may create new live samples in the database.
 //
 // We keep this separate from `AppServerClient` because it owns lifecycle
 // (cancellation, retry-on-failure) and writes to the database — concerns the
@@ -39,15 +38,24 @@ actor RateLimitPoller {
     private var cooldownUntil: Date?
     private var lastAttemptAt: Date?
     private var consecutiveRateLimits = 0
+    private let source: @Sendable () -> RateLimitsHydrator.Source?
+    private var lastSource: RateLimitsHydrator.Source?
+    private var latest: RateLimitSnapshot?
+    private var fetching = false
+    private var additionalCapturedAt: Date?
+    private static let maxAge: TimeInterval = 5 * 60
 
     init(
         fetcher: any CodexRateLimitsFetching,
         database: DatabaseManager,
         interval: Duration = .seconds(300),
         fetchTimeout: Duration = .seconds(30),
+        source: @escaping @Sendable () -> RateLimitsHydrator.Source? = { nil },
         onFailure: @escaping @Sendable () async -> Void = {},
         onSnapshot: @escaping @Sendable (RateLimitSnapshot) async -> Void
     ) {
+        self.source = source
+        self.lastSource = source()
         self.fetcher = fetcher
         self.database = database
         self.interval = interval
@@ -69,6 +77,7 @@ actor RateLimitPoller {
             database: database,
             interval: interval,
             fetchTimeout: fetchTimeout,
+            source: { RateLimitsHydrator.Source.current() },
             onFailure: onFailure,
             onSnapshot: onSnapshot)
     }
@@ -122,6 +131,37 @@ actor RateLimitPoller {
         cooldownUntil = nil
     }
 
+    // Import notifications only publish new data. They never start an app-server.
+    func refreshFromHistory(now: Date = Date()) async -> RateLimitSnapshot? {
+        guard !fetching, let current = source(), current == lastSource else { return nil }
+        let cutoff = now.addingTimeInterval(-Self.maxAge)
+        let local = try? await RateLimitsHydrator.loadLatest(
+            database: database, source: current, since: cutoff, now: now)
+        // A manual fetch or an account change can race the database read.
+        guard !fetching, current == lastSource, current == source() else { return nil }
+        if let latest, latest.hasExpiredWindow(at: now) { return nil }
+        if let local, local.capturedAt > (latest?.capturedAt ?? .distantPast) {
+            guard local.primary != nil || local.secondary != nil,
+                  !local.hasExpiredWindow(at: now) else { return nil }
+            if !local.additional.isEmpty { additionalCapturedAt = local.capturedAt }
+            // Rollouts can omit live-only fields. Do not backfill missing
+            // headline windows: weekly-only accounts are valid.
+            latest = RateLimitSnapshot(
+                observationScope: latest?.observationScope,
+                capturedAt: local.capturedAt,
+                planType: local.planType ?? latest?.planType,
+                primary: local.primary,
+                secondary: local.secondary,
+                additional: local.additional.isEmpty ? (latest?.additional ?? []) : local.additional,
+                resetCreditsAvailable: latest?.resetCreditsAvailable)
+        }
+        // Repeated headline samples must not keep live-only limits fresh forever.
+        if let additionalCapturedAt, additionalCapturedAt <= cutoff { return nil }
+        guard let latest, latest.primary != nil || latest.secondary != nil,
+              latest.capturedAt > cutoff, latest.capturedAt <= now else { return nil }
+        return latest
+    }
+
     // MARK: - Single poll
 
     @discardableResult
@@ -130,6 +170,13 @@ actor RateLimitPoller {
         bypassMinimumGap: Bool = false
     ) async -> PollOutcome {
         let now = Date()
+        if !bypassMinimumGap, let cached = await refreshFromHistory(now: now) {
+            await onSnapshot(cached)
+            DeveloperLog.eventRecord(
+                "ratelimits.poll.local", category: "poller", trigger: trigger,
+                provider: "codex", result: "success")
+            return .success(cached)
+        }
         if let until = cooldownUntil, until > now {
             let remaining = until.timeIntervalSince(now)
             Log.poller.info("codex usage skipped — in 429 cooldown for \(Int(remaining), privacy: .public)s more")
@@ -149,10 +196,12 @@ actor RateLimitPoller {
                 until: until))
         }
 
-        if !bypassMinimumGap, let last = lastAttemptAt {
+        let requestSource = source()
+        let needsCalibration = requestSource != lastSource || latest?.hasExpiredWindow(at: now) == true
+        if let last = lastAttemptAt, fetching || (!bypassMinimumGap && !needsCalibration) {
             let elapsed = now.timeIntervalSince(last)
             let gapSec = Double(Self.minimumGap.components.seconds)
-            if elapsed < gapSec {
+            if fetching || elapsed < gapSec {
                 Log.poller.info("codex usage skipped — last attempt \(Int(elapsed), privacy: .public)s ago, min gap \(Int(gapSec), privacy: .public)s")
                 DeveloperLog.eventRecord(
                     "ratelimits.poll.skip",
@@ -171,6 +220,8 @@ actor RateLimitPoller {
             }
         }
 
+        fetching = true
+        defer { fetching = false }
         lastAttemptAt = now
         do {
             let fetcher = self.fetcher
@@ -180,7 +231,14 @@ actor RateLimitPoller {
             ) {
                 try await fetcher.readRateLimits()
             }
+            guard requestSource == source() else {
+                await onFailure()
+                return .failure("Codex login changed during refresh")
+            }
             let snapshot = RateLimitSnapshot(from: payload)
+            lastSource = requestSource
+            latest = snapshot
+            additionalCapturedAt = snapshot.additional.isEmpty ? nil : snapshot.capturedAt
             consecutiveRateLimits = 0
             cooldownUntil = nil
             do {
@@ -407,6 +465,15 @@ actor RateLimitPoller {
                 window.usedPercent,
                 max(0, 100 - window.usedPercent)
             ])
+    }
+}
+
+private extension RateLimitSnapshot {
+    func hasExpiredWindow(at now: Date) -> Bool {
+        [primary, secondary].contains { ($0?.resetAt ?? .distantFuture) <= now }
+            || additional.contains { extra in
+                [extra.primary, extra.secondary].contains { ($0?.resetAt ?? .distantFuture) <= now }
+            }
     }
 }
 
