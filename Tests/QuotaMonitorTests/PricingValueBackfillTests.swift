@@ -38,15 +38,18 @@ struct PricingValueBackfillTests {
         ]
         #expect(!BundledPricingCatalog.codexModelIds.contains(model + "-flex"))
         #expect(!BundledPricingCatalog.codexModelIds.contains(model + "-ultrafast"))
-        let expected = try cases.map { testCase in
+        var expected: [Double] = []
+        for testCase in cases {
             try insertUsageEvent(
                 in: db, provider: "codex", modelId: model,
                 input: testCase.input, cached: 20_000, output: 1_000,
                 codexCacheWrite: 10_000, serviceTierPreference: testCase.tier,
                 seedValueUSD: 0, timestamp: "2026-12-18T00:00:00Z")
-            let rates = testCase.rates
-            return (Double(testCase.input - 30_000) * rates[0]
-                + 20_000 * rates[1] + 10_000 * rates[2] + 1_000 * rates[3]) / 1_000_000
+            let inputCost = Double(testCase.input - 30_000) * testCase.rates[0]
+            let cachedCost = 20_000.0 * testCase.rates[1]
+            let writeCost = 10_000.0 * testCase.rates[2]
+            let outputCost = 1_000.0 * testCase.rates[3]
+            expected.append((inputCost + cachedCost + writeCost + outputCost) / 1_000_000.0)
         }
         try db.pool.write { try PricingService.backfillUnpricedValues(in: $0) }
         let actual = try valueUSD(in: db)
