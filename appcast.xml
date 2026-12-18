@@ -16,6 +16,19 @@
           keeping newest-first is conventional and human-readable.
         -->
         <item>
+            <title>QuotaMonitor 1.0.20</title>
+            <pubDate>Fri, 18 Dec 2026 04:20:37 +0000</pubDate>
+            <sparkle:version>10000209000</sparkle:version>
+            <sparkle:shortVersionString>1.0.20</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink xml:lang="en">https://raw.githubusercontent.com/timmyagentic/quota-monitor/main/ReleaseNotes/1.0.20.en.html</sparkle:releaseNotesLink>
+            <sparkle:releaseNotesLink xml:lang="zh-Hans">https://raw.githubusercontent.com/timmyagentic/quota-monitor/main/ReleaseNotes/1.0.20.zh-Hans.html</sparkle:releaseNotesLink>
+            <enclosure
+                url="https://github.com/timmyagentic/quota-monitor/releases/download/v1.0.20/QuotaMonitor-1.0.20.dmg"
+                type="application/octet-stream"
+                sparkle:edSignature="YKCl2dFhlu4hKhJ9gMLYNcQ/2IbpXmQpaeIdhVJywO99jdFPhmwB/YtbgmdS6FEm8nUovyYZ66pBR/disOiiBg==" length="9256571" />
+        </item>
+        <item>
             <title>QuotaMonitor 1.0.19</title>
             <pubDate>Sat, 28 Nov 2026 15:17:50 +0000</pubDate>
             <sparkle:version>10000199000</sparkle:version>
