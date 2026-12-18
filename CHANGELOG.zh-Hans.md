@@ -28,19 +28,16 @@ appcast 中按系统语言切换的双语更新说明。
 
 ## [Unreleased]
 
+## [1.0.20] — 2026-12-18
+
 #### Summary
 
+- 菜单栏和 Codex 侧边栏优先显示近期的本地额度记录，减少反复启动 Codex CLI 的次数。
 - Quota Monitor 现在可以估算 Codex 新旧会话中 GPT-6.3 Astra 的 API 等值费用。
 
 ### 新增
 
 - **GPT-6.3 Astra 定价。** 支持短、长上下文的官方 Standard 和 Fast 价格，包括 30 分钟缓存写入。
-
-## [1.0.20] — 2026-12-14
-
-#### Summary
-
-- 菜单栏和 Codex 侧边栏优先显示近期的本地额度记录，减少反复启动 Codex CLI 的次数。
 
 ### 变更
 
