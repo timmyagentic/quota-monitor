@@ -24,6 +24,38 @@ import GRDB
 @Suite("PricingService.backfillAllValues")
 struct PricingValueBackfillTests {
 
+    @Test("GPT-6.3 Astra values Standard and Fast on both sides of the Long boundary")
+    func astra63Pricing() throws {
+        let model = "gpt-6.3-astra"
+        let db = try makeDatabase()
+        let cases: [(input: Int64, tier: String, rates: [Double])] = [
+            (272_000, "default", [8, 0.4, 10, 40]),
+            (272_001, "default", [16, 0.8, 20, 60]),
+            (272_000, "priority", [16, 0.8, 20, 80]),
+            (272_001, "priority", [32, 1.6, 40, 120]),
+            (272_000, "flex", [8, 0.4, 10, 40]),
+            (272_001, "ultrafast", [16, 0.8, 20, 60]),
+        ]
+        #expect(!BundledPricingCatalog.codexModelIds.contains(model + "-flex"))
+        #expect(!BundledPricingCatalog.codexModelIds.contains(model + "-ultrafast"))
+        let expected = try cases.map { testCase in
+            try insertUsageEvent(
+                in: db, provider: "codex", modelId: model,
+                input: testCase.input, cached: 20_000, output: 1_000,
+                codexCacheWrite: 10_000, serviceTierPreference: testCase.tier,
+                seedValueUSD: 0, timestamp: "2026-12-18T00:00:00Z")
+            let rates = testCase.rates
+            return (Double(testCase.input - 30_000) * rates[0]
+                + 20_000 * rates[1] + 10_000 * rates[2] + 1_000 * rates[3]) / 1_000_000
+        }
+        try db.pool.write { try PricingService.backfillUnpricedValues(in: $0) }
+        let actual = try valueUSD(in: db)
+        #expect(actual.count == expected.count)
+        for (value, price) in zip(actual, expected) {
+            #expect(abs(value - price) < 1e-9)
+        }
+    }
+
     @Test("Ultrafast catalog and all backfill scopes agree at the long-context boundary",
           arguments: ["gpt-6-astra", "gpt-6.1-sol"])
     func ultrafastPrices(model: String) throws {
@@ -983,6 +1015,7 @@ struct PricingValueBackfillTests {
 
         #expect(!entries.isEmpty)
         let cacheWritePremiumModelIds: Set<String> = [
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6-astra",

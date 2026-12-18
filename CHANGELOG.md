@@ -34,6 +34,14 @@ window copy.
 
 ## [Unreleased]
 
+#### Summary
+
+- Quota Monitor now estimates API-equivalent costs for GPT-6.3 Astra in new and existing Codex history.
+
+### Added
+
+- **GPT-6.3 Astra pricing.** Apply official Standard and Fast rates for short and long contexts, including 30-minute cache writes.
+
 ## [1.0.20] — 2026-12-14
 
 #### Summary

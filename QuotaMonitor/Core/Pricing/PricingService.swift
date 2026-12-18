@@ -71,6 +71,7 @@ enum CodexFastMode {
     /// model_id → multiplier used only to materialize Fast catalog rows.
     /// Empty for any model not listed (toggle effectively no-ops for it).
     static let multipliers: [String: Double] = [
+        "gpt-6.3-astra": 2.0,
         "gpt-6.2-astra": 2.0,
         "gpt-6.2-sol": 2.0,
         "gpt-6-astra": 2.0,
@@ -124,6 +125,7 @@ enum CodexLongContextPricing {
     static let outputPriceMultiplier = 1.5
     static let suffix = "-long"
     static let modelIds: Set<String> = [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6-astra",
@@ -138,6 +140,7 @@ enum CodexLongContextPricing {
         "gpt-5.4",
     ]
     static let fastModelIds: Set<String> = [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6-astra",
@@ -241,6 +244,7 @@ enum BundledPricingCatalog {
 
     private static let codexBaseModelIds: Set<String> = [
         "gpt-5",
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6-astra",
@@ -275,6 +279,12 @@ enum BundledPricingCatalog {
               effectiveModelId: "gpt-5", isOfficial: true,
               note: "Used for sessions that lack turn_context model metadata.",
               sourceUrl: "https://openai.com/api/pricing/"),
+        .init(modelId: "gpt-6.3-astra", displayName: "GPT-6.3 Astra",
+              inputPricePerMillion: 8.00, cachedInputPricePerMillion: 0.40, outputPricePerMillion: 40.00,
+              cacheCreationPricePerMillion: 10.00,
+              effectiveModelId: "gpt-6.3-astra", isOfficial: true,
+              note: "Official Standard Short price with 30-minute cache writes.",
+              sourceUrl: "https://developers.openai.com/api/docs/models/gpt-6.3-astra"),
         .init(modelId: "gpt-6.2-astra", displayName: "GPT-6.2 Astra",
               inputPricePerMillion: 8.00, cachedInputPricePerMillion: 0.40, outputPricePerMillion: 40.00,
               cacheCreationPricePerMillion: 10.00,
