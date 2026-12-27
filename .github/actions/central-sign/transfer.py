@@ -41,11 +41,31 @@ def seal():
     Path("payload.tar").unlink()
 
 
+def read_github(*args, download=False):
+    # Retry only reads. A timed-out dispatch might already be running.
+    for attempt in range(4):
+        try:
+            if download:
+                with tempfile.TemporaryDirectory(dir=".") as stage:
+                    run("gh", *args, "-D", stage, stderr=subprocess.PIPE)
+                    Path(stage).rename("result")
+                return
+            return run("gh", *args, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:
+            if attempt == 3 or not re.search(
+                rb"timeout|connection reset|unexpected EOF|HTTP 50[0234]|TLS handshake|temporarily unavailable",
+                exc.stderr or b"", re.I
+            ):
+                raise RuntimeError("GitHub read failed") from None
+            print("Transient GitHub read error; retrying", flush=True)
+            time.sleep(2 ** attempt)
+
+
 def api(endpoint, payload=None):
     cmd = ["gh", "api", "-H", "X-GitHub-Api-Version: 2026-03-10", f"repos/{HUB}/actions/{endpoint}"]
     if payload is not None:
         return json.loads(run(*cmd, "--method", "POST", "--input", "-", input=json.dumps(payload).encode()))
-    return json.loads(run(*cmd))
+    return json.loads(read_github(*cmd[1:]))
 
 
 def receive():
@@ -69,7 +89,7 @@ def receive():
     else:
         sys.exit("Signing request timed out")
     os.chdir(env["WORK"])
-    run("gh", "run", "download", str(rid), "-R", HUB, "-n", "signed-macos", "-D", "result")
+    read_github("run", "download", str(rid), "-R", HUB, "-n", "signed-macos", download=True)
     receipt = json.loads(Path("result/receipt.json").read_bytes())
     if any(receipt.get(k) != v for k, v in dict(request, sha=env["GITHUB_SHA"], version=env["GITHUB_REF_NAME"]).items()):
         sys.exit("Unexpected signing receipt")
