@@ -34,6 +34,14 @@ window copy.
 
 ## [Unreleased]
 
+#### Summary
+
+- The contributor guide explains how to resume work in the same folder and when to share changes for review.
+
+### Changed
+
+- **Contributor guide.** Clarify when to open a pull request and how to continue local work in the same worktree.
+
 ## [1.0.20] — 2026-12-18
 
 #### Summary
