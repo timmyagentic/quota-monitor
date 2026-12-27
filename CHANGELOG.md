@@ -40,6 +40,7 @@ window copy.
 
 ### Changed
 
+- **Installer verification.** Verify the signed installer for each brand before publishing updates.
 - **Contributor guide.** Clarify when to open a pull request and how to continue local work in the same worktree.
 
 ## [1.0.20] — 2026-12-18

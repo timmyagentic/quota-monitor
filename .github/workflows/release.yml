@@ -3,7 +3,7 @@
 # CodexMonitor (the codex-monitor repo). A shared `test` job gates both
 # brand jobs, which then run in parallel.
 #
-# Each brand job runs the full pipeline (tools/release.sh: tests →
+# Each brand job runs the full pipeline (tools/ci-signing.sh: tests →
 # release build → Developer ID app + DMG notarization → sha256 →
 # mount-verify), signs that final DMG with the Sparkle Ed25519 key, verifies
 # signing did not change its bytes, uploads that exact path to a GitHub
@@ -30,13 +30,8 @@
 # required, delete both the GitHub Release and tag, then recreate them.
 #
 # Secret setup (one-time):
-#   DEVELOPER_ID_CERTIFICATE_BASE64 — base64-encoded .p12 export containing
-#     the Developer ID Application cert and private key.
-#   DEVELOPER_ID_CERTIFICATE_PASSWORD — password for that .p12 export.
-#   DEVELOPER_ID_APPLICATION — optional exact identity name, e.g.
-#     "Developer ID Application: Your Name (TEAMID)".
-#   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD — notarytool
-#     credentials used by CI.
+#   request-signing environment: Dispatch client ID and private key.
+#   Apple credentials are held only by the independent signing service.
 #   SPARKLE_PRIVATE_KEY — base64 Ed25519 seed (`generate_keys -x`). Signs
 #     both brands' DMGs; its public half is SUPublicEDKey in Info.plist,
 #     so the same key is valid for CodexMonitor too.
@@ -47,6 +42,7 @@
 name: release
 
 on:
+  workflow_dispatch:
   push:
     tags: ['v*']
 
@@ -64,25 +60,20 @@ concurrency:
 jobs:
   # ── shared gate: tests must pass before any DMG is built ──────────
   test:
+    environment: request-signing
     runs-on: macos-15
     timeout-minutes: 15
     steps:
       - name: Validate required release secrets
         env:
-          DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 }}
-          DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          DISPATCH_CLIENT_ID: ${{ secrets.DISPATCH_CLIENT_ID }}
+          DISPATCH_PRIVATE_KEY: ${{ secrets.DISPATCH_PRIVATE_KEY }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           CODEX_MONITOR_PAT: ${{ secrets.CODEX_MONITOR_PAT }}
         run: |
           required=(
-            DEVELOPER_ID_CERTIFICATE_BASE64
-            DEVELOPER_ID_CERTIFICATE_PASSWORD
-            APPLE_ID
-            APPLE_TEAM_ID
-            APPLE_APP_SPECIFIC_PASSWORD
+            DISPATCH_CLIENT_ID
+            DISPATCH_PRIVATE_KEY
             SPARKLE_PRIVATE_KEY
             CODEX_MONITOR_PAT
           )
@@ -108,6 +99,7 @@ jobs:
           xcodebuild -version || true
 
       - name: Verify tag matches Resources/VERSION
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           FILE_VERSION="$(tr -d '[:space:]' < Resources/VERSION)"
@@ -119,6 +111,7 @@ jobs:
           fi
 
       - name: Validate release notes
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         # Runs in the shared gate so BOTH brand jobs are blocked when the
         # changelogs are missing or malformed for this version.
         run: |
@@ -138,6 +131,7 @@ jobs:
   # ── Quota Monitor (this repo) ─────────────────────────────────────
   release-quota-monitor:
     needs: test
+    environment: request-signing
     # This job creates this repo's Release, pushes the Appcast branch, and
     # opens its PR, so only this job receives built-in-token write access.
     permissions:
@@ -159,55 +153,26 @@ jobs:
           swift --version
           xcodebuild -version || true
 
-      - name: Import Developer ID certificate
-        env:
-          DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 }}
-          DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
-          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
-        run: |
-          if [[ -z "${DEVELOPER_ID_CERTIFICATE_BASE64}" || -z "${DEVELOPER_ID_CERTIFICATE_PASSWORD}" ]]; then
-            echo "::error::Developer ID certificate secrets are missing. Configure DEVELOPER_ID_CERTIFICATE_BASE64 and DEVELOPER_ID_CERTIFICATE_PASSWORD."
-            exit 1
-          fi
-
-          KEYCHAIN_PATH="${RUNNER_TEMP}/developer-id-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(uuidgen)"
-          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
-
-          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${KEYCHAIN_PATH}"
-          security default-keychain -s "${KEYCHAIN_PATH}"
-
-          printf '%s' "${DEVELOPER_ID_CERTIFICATE_BASE64}" | base64 -D > "${CERT_PATH}"
-          security import "${CERT_PATH}" \
-            -k "${KEYCHAIN_PATH}" \
-            -P "${DEVELOPER_ID_CERTIFICATE_PASSWORD}" \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-
-          security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
-          if [[ -n "${DEVELOPER_ID_APPLICATION}" ]] && \
-             ! security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | grep -Fq "${DEVELOPER_ID_APPLICATION}"; then
-            echo "::error::DEVELOPER_ID_APPLICATION does not match an imported identity."
-            exit 1
-          fi
-
       - name: Run release pipeline
-        # tests + release build + DMG + sha256 + mount-verify self-check.
         env:
-          QM_RELEASE_SIGNING: developer-id
-          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          NOTARYTOOL_TIMEOUT: 2h
-        run: ./tools/release.sh
+          QM_RELEASE_CHANNEL: stable
+        run: tools/ci-signing.sh build
+      - name: Request isolated Developer ID signing and notarization
+        id: signed
+        uses: ./.github/actions/central-sign
+        with:
+          product: .build/QuotaMonitor.app
+          profile: quota
+          client-id: ${{ secrets.DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.DISPATCH_PRIVATE_KEY }}
+      - name: Validate the returned disk image
+        env:
+          QM_RELEASE_CHANNEL: stable
+          SIGNED_DMG: ${{ steps.signed.outputs.file }}
+        run: tools/ci-signing.sh verify "$SIGNED_DMG"
 
       - name: Extract CHANGELOG section for this release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         # Slice the `## [X.Y.Z] — YYYY-MM-DD` block out of CHANGELOG.md
         # to feed `gh release create --notes-file`. This step now fails if
         # the section is missing; releases must ship clear user-facing notes.
@@ -230,6 +195,7 @@ jobs:
           echo "-----------------------"
 
       - name: Sign release DMG + build appcast entry
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         # Validate and sign the final notarized DMG before publication. The
         # signature command must not change the bytes described by the sidecar.
         id: appcast
@@ -270,6 +236,7 @@ jobs:
           echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
 
       - name: Create GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -281,6 +248,7 @@ jobs:
             --notes-file "${{ steps.notes.outputs.path }}"
 
       - name: Open appcast PR
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         # The feed is served from main (raw.githubusercontent.com/.../main
         # /appcast.xml) and main is branch-protected, so CI can't push the
         # entry directly — it opens a PR for the maintainer to merge.
@@ -315,6 +283,7 @@ jobs:
   # ── CodexMonitor (codex-monitor repo) ─────────────────────────────
   release-codex-monitor:
     needs: test
+    environment: request-signing
     # External publication uses CODEX_MONITOR_PAT; the built-in token only
     # needs to read this source repository.
     permissions:
@@ -331,43 +300,6 @@ jobs:
         run: |
           swift --version
           xcodebuild -version || true
-
-      - name: Import Developer ID certificate
-        env:
-          DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 }}
-          DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
-          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
-        run: |
-          if [[ -z "${DEVELOPER_ID_CERTIFICATE_BASE64}" || -z "${DEVELOPER_ID_CERTIFICATE_PASSWORD}" ]]; then
-            echo "::error::Developer ID certificate secrets are missing. Configure DEVELOPER_ID_CERTIFICATE_BASE64 and DEVELOPER_ID_CERTIFICATE_PASSWORD."
-            exit 1
-          fi
-
-          KEYCHAIN_PATH="${RUNNER_TEMP}/developer-id-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(uuidgen)"
-          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
-
-          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${KEYCHAIN_PATH}"
-          security default-keychain -s "${KEYCHAIN_PATH}"
-
-          printf '%s' "${DEVELOPER_ID_CERTIFICATE_BASE64}" | base64 -D > "${CERT_PATH}"
-          security import "${CERT_PATH}" \
-            -k "${KEYCHAIN_PATH}" \
-            -P "${DEVELOPER_ID_CERTIFICATE_PASSWORD}" \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-
-          security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
-          if [[ -n "${DEVELOPER_ID_APPLICATION}" ]] && \
-             ! security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | grep -Fq "${DEVELOPER_ID_APPLICATION}"; then
-            echo "::error::DEVELOPER_ID_APPLICATION does not match an imported identity."
-            exit 1
-          fi
 
       - name: Switch branding to CodexMonitor
         run: |
@@ -395,15 +327,24 @@ jobs:
 
       - name: Run release pipeline
         env:
-          QM_RELEASE_SIGNING: developer-id
-          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          NOTARYTOOL_TIMEOUT: 2h
-        run: ./tools/release.sh
+          QM_RELEASE_CHANNEL: stable
+        run: tools/ci-signing.sh build
+      - name: Request isolated Developer ID signing and notarization
+        id: signed
+        uses: ./.github/actions/central-sign
+        with:
+          product: .build/QuotaMonitor.app
+          profile: codex
+          client-id: ${{ secrets.DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.DISPATCH_PRIVATE_KEY }}
+      - name: Validate the returned disk image
+        env:
+          QM_RELEASE_CHANNEL: stable
+          SIGNED_DMG: ${{ steps.signed.outputs.file }}
+        run: tools/ci-signing.sh verify "$SIGNED_DMG"
 
       - name: Extract CHANGELOG section for this release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         # Same strictness as the Quota Monitor job: a missing section
         # fails the release instead of shipping a stub.
         id: notes
@@ -422,6 +363,7 @@ jobs:
           echo "path=${NOTES_FILE}" >> "${GITHUB_OUTPUT}"
 
       - name: Sign release DMG + build appcast entry
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         id: appcast
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
@@ -464,6 +406,7 @@ jobs:
           echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
 
       - name: Create GitHub Release on codex-monitor repo
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.CODEX_MONITOR_PAT }}
         run: |
@@ -476,6 +419,7 @@ jobs:
             --notes-file "${{ steps.notes.outputs.path }}"
 
       - name: Publish appcast entry to codex-monitor
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         # codex-monitor's main is unprotected, so the signed entry is
         # pushed straight to its feed (no PR gate). The signature was
         # computed over the exact published DMG, so the feed is correct by

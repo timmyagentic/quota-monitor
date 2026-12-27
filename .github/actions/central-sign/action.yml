@@ -1,0 +1,57 @@
+name: Request Developer ID signing
+description: Send an encrypted release candidate and verify the returned file
+inputs:
+  product:
+    description: Path to one app bundle or Mach-O executable
+    required: true
+  profile:
+    description: Enrolled signing profile
+    required: true
+  client-id:
+    description: Dispatch App client id
+    required: true
+  private-key:
+    description: Dispatch App credential for this project
+    required: true
+outputs:
+  file:
+    description: Absolute path to the verified result
+    value: ${{ steps.receive.outputs.file }}
+runs:
+  using: composite
+  steps:
+    - id: seal
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        PRODUCT: ${{ inputs.product }}
+      run: python3 -I "$GITHUB_ACTION_PATH/transfer.py" seal
+    - id: upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: unsigned-macos-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.profile }}
+        path: ${{ steps.seal.outputs.dir }}/send/
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+    - id: dispatch
+      uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: timmyagentic
+        repositories: apple-signing
+        permission-actions: write
+    - id: receive
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.dispatch.outputs.token }}
+        ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        PROFILE: ${{ inputs.profile }}
+        WORK: ${{ steps.seal.outputs.dir }}
+      run: python3 -I "$GITHUB_ACTION_PATH/transfer.py" receive
+    - if: always() && steps.seal.outputs.dir != ''
+      shell: bash
+      env:
+        WORK: ${{ steps.seal.outputs.dir }}
+      run: rm -f "$WORK/one-time.key" "$WORK/payload.tar"

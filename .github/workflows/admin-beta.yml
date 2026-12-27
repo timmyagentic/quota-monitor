@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   release:
+    environment: request-signing
     runs-on: macos-15
     timeout-minutes: 360
     steps:
@@ -55,57 +56,33 @@ jobs:
           else
             python3 tools/admin-beta.py
           fi
-      - name: Import Developer ID certificate
+      - name: Load reviewed signing client from dispatch revision
         if: ${{ !inputs.verify_only }}
-        id: signing
-        env:
-          DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 }}
-          DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
-          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
-        shell: bash
         run: |
           set -euo pipefail
-          keychain_path="${RUNNER_TEMP}/developer-id-signing.keychain-db"
-          keychain_password="$(uuidgen)"
-          certificate_path="${RUNNER_TEMP}/developer-id.p12"
-
-          security create-keychain -p "${keychain_password}" "${keychain_path}"
-          security set-keychain-settings -lut 21600 "${keychain_path}"
-          security unlock-keychain -p "${keychain_password}" "${keychain_path}"
-          security list-keychains -d user -s "${keychain_path}"
-          security default-keychain -s "${keychain_path}"
-
-          printf '%s' "${DEVELOPER_ID_CERTIFICATE_BASE64}" | base64 -D > "${certificate_path}"
-          security import "${certificate_path}" \
-            -k "${keychain_path}" \
-            -P "${DEVELOPER_ID_CERTIFICATE_PASSWORD}" \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "${keychain_password}" "${keychain_path}"
-
-          security find-identity -v -p codesigning "${keychain_path}"
-          if [[ -n "${DEVELOPER_ID_APPLICATION}" ]] \
-             && ! security find-identity -v -p codesigning "${keychain_path}" \
-               | grep -Fq "${DEVELOPER_ID_APPLICATION}"; then
-            echo "::error::DEVELOPER_ID_APPLICATION does not match the imported identity"
-            exit 1
-          fi
-          echo "keychain_path=${keychain_path}" >> "${GITHUB_OUTPUT}"
-
+          git archive "$GITHUB_SHA" .github/actions/central-sign tools/ci-signing.sh | tar -xf -
       - name: Build, sign, and notarize Private Beta
         if: ${{ !inputs.verify_only }}
         env:
           QM_RELEASE_CHANNEL: private-beta
           QM_BETA_SEQUENCE: ${{ steps.prepare.outputs.beta_sequence }}
-          QM_RELEASE_SIGNING: developer-id
-          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          NOTARYTOOL_TIMEOUT: 2h
-        run: ./tools/release.sh --force
-
+        run: tools/ci-signing.sh build
+      - name: Request isolated Developer ID signing and notarization
+        if: ${{ !inputs.verify_only }}
+        id: signed
+        uses: ./.github/actions/central-sign
+        with:
+          product: .build/QuotaMonitor.app
+          profile: beta
+          client-id: ${{ secrets.DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.DISPATCH_PRIVATE_KEY }}
+      - name: Validate the returned disk image
+        if: ${{ !inputs.verify_only }}
+        env:
+          QM_RELEASE_CHANNEL: private-beta
+          QM_BETA_SEQUENCE: ${{ steps.prepare.outputs.beta_sequence }}
+          SIGNED_DMG: ${{ steps.signed.outputs.file }}
+        run: tools/ci-signing.sh verify "$SIGNED_DMG"
 
       - name: Sign and publish Private Beta
         if: ${{ !inputs.verify_only }}
@@ -123,8 +100,3 @@ jobs:
           module = runpy.run_path('tools/admin-beta.py', run_name='admin_beta')
           module['progress']('构建或发布失败，请查看 GitHub 日志并核对已有产物。', status='needs_attention')
           PYTHON
-      - name: Remove temporary signing keychain
-        if: ${{ always() && steps.signing.outputs.keychain_path != '' }}
-        env:
-          SIGNING_KEYCHAIN: ${{ steps.signing.outputs.keychain_path }}
-        run: security delete-keychain "$SIGNING_KEYCHAIN"

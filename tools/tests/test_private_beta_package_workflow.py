@@ -64,13 +64,15 @@ class PrivateBetaPackageWorkflowTests(unittest.TestCase):
             "Verify exact packaged build",
         )
         self.assertIn("QM_RELEASE_CHANNEL: private-beta", build)
-        self.assertIn("QM_RELEASE_SIGNING: developer-id", build)
+        self.assertIn("uses: ./.github/actions/central-sign", build)
+        self.assertIn("profile: beta", build)
+        self.assertNotRegex(self.workflow, r"secrets\.(?:DEVELOPER_ID_|APPLE_)")
+        transport = (REPO_ROOT / ".github/actions/central-sign/transfer.py").read_text()
+        self.assertIn('"-aes-256-gcm"', transport)
+        self.assertIn('"-inkey", "one-time.key"', transport)
         for secret in (
-            "DEVELOPER_ID_CERTIFICATE_BASE64",
-            "DEVELOPER_ID_CERTIFICATE_PASSWORD",
-            "APPLE_ID",
-            "APPLE_TEAM_ID",
-            "APPLE_APP_SPECIFIC_PASSWORD",
+            "DISPATCH_CLIENT_ID",
+            "DISPATCH_PRIVATE_KEY",
         ):
             with self.subTest(secret=secret):
                 self.assertIn(f"secrets.{secret}", self.workflow)
@@ -89,7 +91,7 @@ class PrivateBetaPackageWorkflowTests(unittest.TestCase):
     def test_one_time_certificate_uses_authenticated_encryption(self):
         certificate = self.step(
             "Validate one-time recipient certificate",
-            "Import Developer ID certificate",
+            "Load reviewed signing client from dispatch revision",
         )
         encrypt = self.step(
             "Encrypt package for one-time recipient",
