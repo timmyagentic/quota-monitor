@@ -104,16 +104,16 @@ class DeveloperIDReleaseTests(unittest.TestCase):
         self.assertIn("QM_DISTRIBUTION=developer-id ./build.sh", release)
         self.assertIn('QM_DISTRIBUTION="developer-id" ./build.sh', make_dmg)
 
-    def test_ci_imports_developer_id_certificate_and_keeps_sparkle_signing(self):
+    def test_ci_delegates_developer_id_and_keeps_sparkle_signing(self):
         workflow = self.read_text(".github/workflows/release.yml")
 
-        self.assertIn("DEVELOPER_ID_CERTIFICATE_BASE64", workflow)
-        self.assertIn("DEVELOPER_ID_CERTIFICATE_PASSWORD", workflow)
-        self.assertIn("DEVELOPER_ID_APPLICATION", workflow)
-        self.assertIn("APPLE_ID", workflow)
-        self.assertIn("APPLE_TEAM_ID", workflow)
-        self.assertIn("APPLE_APP_SPECIFIC_PASSWORD", workflow)
-        self.assertIn("QM_RELEASE_SIGNING: developer-id", workflow)
+        self.assertNotRegex(workflow, r"secrets\.(?:DEVELOPER_ID_|APPLE_)")
+        self.assertEqual(workflow.count("uses: ./.github/actions/central-sign"), 2)
+        self.assertEqual(workflow.count('tools/ci-signing.sh verify "$SIGNED_DMG"'), 2)
+        self.assertIn("profile: quota", workflow)
+        self.assertIn("profile: codex", workflow)
+        for step in ("Create GitHub Release", "Publish appcast", "Open appcast PR"):
+            self.assertRegex(workflow, rf"- name: {step}[^\n]*\n        if: github.event_name == 'push' && github.ref_type == 'tag'")
 
         self.assertIn("SPARKLE_PRIVATE_KEY", workflow)
         self.assertIn("./tools/verify-signing-key.sh", workflow)
@@ -134,11 +134,8 @@ class DeveloperIDReleaseTests(unittest.TestCase):
         preflight_end = shared_job.index("      - uses: actions/checkout")
         preflight = shared_job[:preflight_end]
         required = (
-            "DEVELOPER_ID_CERTIFICATE_BASE64",
-            "DEVELOPER_ID_CERTIFICATE_PASSWORD",
-            "APPLE_ID",
-            "APPLE_TEAM_ID",
-            "APPLE_APP_SPECIFIC_PASSWORD",
+            "DISPATCH_CLIENT_ID",
+            "DISPATCH_PRIVATE_KEY",
             "SPARKLE_PRIVATE_KEY",
             "CODEX_MONITOR_PAT",
         )

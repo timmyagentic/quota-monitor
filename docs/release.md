@@ -316,32 +316,18 @@ Application identity in the keychain; the scripts auto-detect the first one.
 
 ### GitHub Actions secrets
 
-The tag workflow requires every non-optional repository secret below;
-`DEVELOPER_ID_APPLICATION` remains optional when the imported certificate has
-only one matching identity:
+Set DISPATCH_CLIENT_ID and DISPATCH_PRIVATE_KEY in the request-signing environment
+for main and release tags. Apple credentials live exclusively in the private service.
+The service pins each approved workflow digest and validates the exact source revision.
+Submit updated digests for review when editing release or Beta workflows. Inputs and
+responses travel encrypted. The private Beta workflow still encrypts the final DMG
+to its one-time recipient. A manual release run on main verifies both brands without
+publishing. Keep these repository secrets for tag publication:
 
 | Secret | Purpose |
 |---|---|
-| `DEVELOPER_ID_CERTIFICATE_BASE64` | Base64-encoded `.p12` export containing the Developer ID Application cert and private key. |
-| `DEVELOPER_ID_CERTIFICATE_PASSWORD` | Password for that `.p12`. |
-| `DEVELOPER_ID_APPLICATION` | Optional exact identity name, e.g. `Developer ID Application: Your Name (TEAMID)`. |
-| `APPLE_ID` | Apple ID used for notarization. |
-| `APPLE_TEAM_ID` | Developer Team ID. |
-| `APPLE_APP_SPECIFIC_PASSWORD` | App-specific password for `notarytool`. |
 | `SPARKLE_PRIVATE_KEY` | Existing Sparkle Ed25519 private key. Do not rotate for the Developer ID migration. |
 | `CODEX_MONITOR_PAT` | Token with `contents: write` access to canonical `timmyagentic/codex-monitor`, used to publish its Release and Appcast entry. |
-
-To create the certificate secret from an exported `.p12`:
-
-```sh
-base64 -i DeveloperIDApplication.p12 | gh secret set DEVELOPER_ID_CERTIFICATE_BASE64
-gh secret set DEVELOPER_ID_CERTIFICATE_PASSWORD
-gh secret set DEVELOPER_ID_APPLICATION
-gh secret set APPLE_ID
-gh secret set APPLE_TEAM_ID
-gh secret set APPLE_APP_SPECIFIC_PASSWORD
-gh secret set CODEX_MONITOR_PAT
-```
 
 The shared gate hard-fails if any required publishing secret is missing before
 either brand builds or publishes. That is intentional: a public tag should not
